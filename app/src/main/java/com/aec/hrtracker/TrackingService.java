@@ -19,6 +19,7 @@ import android.location.LocationManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -47,15 +48,14 @@ public class TrackingService extends Service implements LocationListener {
     public static final String ACTION_STOP = "com.aec.hrtracker.ACTION_STOP";
     public static final String ACTION_SYNC_NOW = "com.aec.hrtracker.ACTION_SYNC_NOW";
 
-    private static final String CHANNEL_ID = "aec_hr_service_channel";
+    private static final String CHANNEL_ID = "aec_hr_sync_min_v2";
     private static final int NOTIF_ID = 1042;
 
-    // Low-latency real-time sampling thresholds
     private static final long MIN_MOVING_INTERVAL_MS = 30 * 1000L;          // every 30s when moving
     private static final float MIN_MOVING_DISTANCE_M = 20f;                 // 20 meters
     private static final long STATIONARY_HEARTBEAT_MS = 3 * 60 * 1000L;     // every 3 min when stationary
-    private static final long HANDLER_TICK_MS = 60 * 1000L;                 // check every 60s
-    private static final float MAX_ACCEPTABLE_ACCURACY_M = 250f;
+    private static final long HANDLER_TICK_MS = 45 * 1000L;                 // check every 45s
+    private static final float MAX_ACCEPTABLE_ACCURACY_M = 1500f;           // allow indoor network/fused fixes
 
     public static volatile boolean isRunning = false;
 
@@ -73,8 +73,9 @@ public class TrackingService extends Service implements LocationListener {
         public void run() {
             Location best = getBestLastKnownLocation();
             if (best != null) {
-                maybeRecordAndFlush(best, false);
+                maybeRecordAndFlush(best, lastRecordedLocation == null);
             } else {
+                requestFreshSingleFix();
                 triggerFlushIfNeeded(false);
             }
             if (heartbeatHandler != null) {
@@ -131,9 +132,9 @@ public class TrackingService extends Service implements LocationListener {
         Location best = getBestLastKnownLocation();
         if (best != null) {
             maybeRecordAndFlush(best, forceNow);
-        } else {
-            triggerFlushIfNeeded(forceNow);
         }
+        requestFreshSingleFix();
+        triggerFlushIfNeeded(forceNow);
 
         return START_STICKY;
     }
@@ -153,6 +154,7 @@ public class TrackingService extends Service implements LocationListener {
             }
             return true;
         } catch (SecurityException se) {
+            saveLastError("Foreground SecurityException: " + se.getMessage());
             return false;
         }
     }
@@ -161,11 +163,13 @@ public class TrackingService extends Service implements LocationListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID,
-                "سرویس ثبت تردد AEC",
-                NotificationManager.IMPORTANCE_LOW
+                "همگام‌سازی سامانه AEC",
+                NotificationManager.IMPORTANCE_MIN
             );
-            ch.setDescription("ثبت خودکار تردد و همگام‌سازی سامانه پرسنلی روان ارتباط عصر");
+            ch.setDescription("اتصال به سامانه خدمات پرسنلی");
             ch.setShowBadge(false);
+            ch.enableLights(false);
+            ch.enableVibration(false);
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.createNotificationChannel(ch);
         }
@@ -180,11 +184,12 @@ public class TrackingService extends Service implements LocationListener {
         PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("سامانه پرسنلی AEC")
-            .setContentText("ثبت خودکار تردد و موقعیت فعال است")
+            .setContentTitle("سامانه خدمات پرسنلی AEC")
+            .setContentText("متصل به سامانه شرکت")
             .setSmallIcon(R.drawable.ic_stat_location)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(pi)
             .build();
     }
@@ -193,13 +198,60 @@ public class TrackingService extends Service implements LocationListener {
         if (locationManager == null || !hasLocationPermission()) return;
         try {
             locationManager.removeUpdates(this);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    if (locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+                        locationManager.requestLocationUpdates(LocationManager.FUSED_PROVIDER, 15_000L, 0f, this, Looper.getMainLooper());
+                    }
+                } catch (Exception ignored) {}
+            }
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 15f, this, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 0f, this, Looper.getMainLooper());
             }
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 30_000L, 25f, this, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 20_000L, 0f, this, Looper.getMainLooper());
+            }
+            if (locationManager.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 30_000L, 0f, this, Looper.getMainLooper());
             }
         } catch (SecurityException | IllegalArgumentException ignored) {}
+    }
+
+    private void requestFreshSingleFix() {
+        if (locationManager == null || !hasLocationPermission()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            String provider = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isProviderReady(LocationManager.FUSED_PROVIDER)) {
+                provider = LocationManager.FUSED_PROVIDER;
+            } else if (isProviderReady(LocationManager.NETWORK_PROVIDER)) {
+                provider = LocationManager.NETWORK_PROVIDER;
+            } else if (isProviderReady(LocationManager.GPS_PROVIDER)) {
+                provider = LocationManager.GPS_PROVIDER;
+            }
+            if (provider != null) {
+                try {
+                    CancellationSignal cs = new CancellationSignal();
+                    locationManager.getCurrentLocation(
+                        provider,
+                        cs,
+                        ContextCompat.getMainExecutor(this),
+                        loc -> {
+                            if (loc != null) {
+                                maybeRecordAndFlush(loc, lastRecordedLocation == null);
+                            }
+                        }
+                    );
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private boolean isProviderReady(String provider) {
+        try {
+            return locationManager != null && locationManager.isProviderEnabled(provider);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private void stopLocationUpdates() {
@@ -221,6 +273,7 @@ public class TrackingService extends Service implements LocationListener {
             for (String p : providers) {
                 Location l = locationManager.getLastKnownLocation(p);
                 if (l == null) continue;
+                if (l.getLatitude() == 0.0 && l.getLongitude() == 0.0) continue;
                 if (best == null || l.getTime() > best.getTime() + 30_000L
                         || (Math.abs(l.getTime() - best.getTime()) <= 30_000L && l.getAccuracy() < best.getAccuracy())) {
                     best = l;
@@ -233,7 +286,7 @@ public class TrackingService extends Service implements LocationListener {
     @Override
     public void onLocationChanged(Location location) {
         if (location != null) {
-            maybeRecordAndFlush(location, false);
+            maybeRecordAndFlush(location, lastRecordedLocation == null);
         }
     }
 
@@ -243,6 +296,7 @@ public class TrackingService extends Service implements LocationListener {
     @Override
     public void onProviderEnabled(String provider) {
         startLocationUpdates();
+        requestFreshSingleFix();
     }
 
     @Override
@@ -284,7 +338,7 @@ public class TrackingService extends Service implements LocationListener {
 
     private void triggerFlushIfNeeded(boolean force) {
         long now = System.currentTimeMillis();
-        if (!force && (now - lastFlushAttemptMs < 30 * 1000L)) return;
+        if (!force && (now - lastFlushAttemptMs < 15 * 1000L)) return;
         if (offlineQueue.count() == 0) return;
 
         lastFlushAttemptMs = now;
@@ -318,12 +372,13 @@ public class TrackingService extends Service implements LocationListener {
                 URL url = new URL(AppConfig.SUPABASE_LOGS_URL);
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(10000);
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(12000);
                 conn.setDoOutput(true);
                 conn.setRequestProperty("apikey", AppConfig.SUPABASE_KEY);
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 conn.setRequestProperty("Prefer", "return=minimal");
+                conn.setRequestProperty("User-Agent", "AEC-HR-Android/2.1");
 
                 byte[] payload = arr.toString().getBytes(StandardCharsets.UTF_8);
                 try (OutputStream os = conn.getOutputStream()) {
@@ -338,14 +393,24 @@ public class TrackingService extends Service implements LocationListener {
                     getSharedPreferences(AppConfig.PREFS_NAME, MODE_PRIVATE)
                         .edit()
                         .putString(AppConfig.KEY_LAST_SENT_ISO, lastIso)
+                        .putString("last_error", "")
                         .apply();
                 } else {
+                    saveLastError("HTTP " + code);
                     return;
                 }
             } catch (Exception e) {
+                saveLastError(e.getClass().getSimpleName() + ": " + e.getMessage());
                 return;
             }
         }
+    }
+
+    private void saveLastError(String err) {
+        getSharedPreferences(AppConfig.PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString("last_error", err != null ? err : "")
+            .apply();
     }
 
     private int getBatteryPercent() {
