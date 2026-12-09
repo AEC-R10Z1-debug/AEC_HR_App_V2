@@ -3,15 +3,11 @@ package com.aec.hrtracker;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
-import android.os.PowerManager;
-import android.provider.Settings;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -20,19 +16,14 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Toast;
 
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
-import java.util.ArrayList;
-import java.util.List;
-
 public class MainActivity extends Activity {
-    private static final int REQ_BASE_PERMS = 201;
-    private static final int REQ_BG_LOC = 202;
+    private static final int REQ_LOC_PERMS = 201;
 
     private WebView webView;
     private OfflineQueue offlineQueue;
@@ -94,33 +85,29 @@ public class MainActivity extends Activity {
         });
 
         webView.loadUrl(AppConfig.WEB_APP_URL);
-        ensureTrackingIfLoggedIn();
+        ensureTrackingIfLoggedIn(false);
     }
 
-    private void ensureTrackingIfLoggedIn() {
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ensureTrackingIfLoggedIn(true);
+    }
+
+    private void ensureTrackingIfLoggedIn(boolean syncNow) {
         SharedPreferences prefs = getSharedPreferences(AppConfig.PREFS_NAME, MODE_PRIVATE);
-        if (prefs.getBoolean(AppConfig.KEY_TRACKING_ACTIVE, false) && hasFineLocation()) {
-            startTrackingService(TrackingService.ACTION_START);
+        if (prefs.getBoolean(AppConfig.KEY_TRACKING_ACTIVE, false) && hasAnyLocation()) {
+            startTrackingService(syncNow ? TrackingService.ACTION_SYNC_NOW : TrackingService.ACTION_START);
         }
     }
 
-    private boolean hasFineLocation() {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private boolean hasBackgroundLocation() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return hasFineLocation();
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private boolean isBatteryOptimizationIgnored() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    private boolean hasAnyLocation() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void startTrackingService(String action) {
-        if (!hasFineLocation()) return;
+        if (!hasAnyLocation()) return;
         Intent svc = new Intent(this, TrackingService.class);
         svc.setAction(action);
         try {
@@ -128,66 +115,26 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void runPermissionFlow() {
-        List<String> needed = new ArrayList<>();
-        if (!hasFineLocation()) {
-            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
-            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+    private void requestLocationPermissionOnly() {
+        if (!hasAnyLocation()) {
+            ActivityCompat.requestPermissions(
+                this,
+                new String[]{
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                },
+                REQ_LOC_PERMS
+            );
+        } else {
+            ensureTrackingIfLoggedIn(true);
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.POST_NOTIFICATIONS);
-            }
-        }
-        if (!needed.isEmpty()) {
-            ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_BASE_PERMS);
-            return;
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasBackgroundLocation()) {
-            new AlertDialog.Builder(this)
-                .setTitle("مجوز ثبت خودکار تردد")
-                .setMessage("برای ثبت خودکار تردد و مسیرها حتی هنگام قفل بودن صفحه، در پنجره بعدی گزینه «همیشه مجاز باشد / Allow all the time» را انتخاب کنید.")
-                .setPositiveButton("تنظیم مجوز", (d, w) ->
-                    ActivityCompat.requestPermissions(
-                        this,
-                        new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION},
-                        REQ_BG_LOC
-                    )
-                )
-                .setNegativeButton("بعداً", null)
-                .show();
-            return;
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isBatteryOptimizationIgnored()) {
-            try {
-                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                i.setData(Uri.parse("package:" + getPackageName()));
-                startActivity(i);
-            } catch (Exception e) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                } catch (Exception ignored) {}
-            }
-            return;
-        }
-
-        ensureTrackingIfLoggedIn();
-        Toast.makeText(this, "همه مجوزهای سامانه فعال هستند", Toast.LENGTH_SHORT).show();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_BASE_PERMS && hasFineLocation()) {
-            ensureTrackingIfLoggedIn();
-            runPermissionFlow();
-        } else if (requestCode == REQ_BG_LOC) {
-            ensureTrackingIfLoggedIn();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isBatteryOptimizationIgnored()) {
-                runPermissionFlow();
-            }
+        if (requestCode == REQ_LOC_PERMS && hasAnyLocation()) {
+            ensureTrackingIfLoggedIn(true);
         }
     }
 
@@ -213,16 +160,13 @@ public class MainActivity extends Activity {
                 .putBoolean(AppConfig.KEY_TRACKING_ACTIVE, true)
                 .putString(AppConfig.KEY_EMP_CODE, empCode != null ? empCode.trim() : "")
                 .putString(AppConfig.KEY_EMP_NAME, empName != null ? empName.trim() : "")
-                .apply();
+                .commit();
 
             runOnUiThread(() -> {
-                if (hasFineLocation()) {
-                    startTrackingService(TrackingService.ACTION_START);
-                    if (!hasBackgroundLocation() || !isBatteryOptimizationIgnored()) {
-                        runPermissionFlow();
-                    }
+                if (hasAnyLocation()) {
+                    startTrackingService(TrackingService.ACTION_SYNC_NOW);
                 } else {
-                    runPermissionFlow();
+                    requestLocationPermissionOnly();
                 }
             });
         }
@@ -232,7 +176,7 @@ public class MainActivity extends Activity {
             getSharedPreferences(AppConfig.PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putBoolean(AppConfig.KEY_TRACKING_ACTIVE, false)
-                .apply();
+                .commit();
             Intent svc = new Intent(MainActivity.this, TrackingService.class);
             svc.setAction(TrackingService.ACTION_STOP);
             try {
@@ -242,16 +186,16 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void requestAllPermissions() {
-            runOnUiThread(MainActivity.this::runPermissionFlow);
+            runOnUiThread(MainActivity.this::requestLocationPermissionOnly);
         }
 
         @JavascriptInterface
         public void sendLocationNow() {
             runOnUiThread(() -> {
-                if (hasFineLocation()) {
+                if (hasAnyLocation()) {
                     startTrackingService(TrackingService.ACTION_SYNC_NOW);
                 } else {
-                    runPermissionFlow();
+                    requestLocationPermissionOnly();
                 }
             });
         }
@@ -262,11 +206,10 @@ public class MainActivity extends Activity {
                 SharedPreferences prefs = getSharedPreferences(AppConfig.PREFS_NAME, MODE_PRIVATE);
                 JSONObject obj = new JSONObject();
                 obj.put("running", TrackingService.isRunning);
-                obj.put("hasFine", hasFineLocation());
-                obj.put("hasBackground", hasBackgroundLocation());
-                obj.put("batteryIgnored", isBatteryOptimizationIgnored());
+                obj.put("hasLocation", hasAnyLocation());
                 obj.put("queuedCount", offlineQueue.count());
                 obj.put("lastSentAt", prefs.getString(AppConfig.KEY_LAST_SENT_ISO, ""));
+                obj.put("lastError", prefs.getString("last_error", ""));
                 return obj.toString();
             } catch (Exception e) {
                 return "{}";
