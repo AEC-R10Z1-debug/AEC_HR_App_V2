@@ -3,19 +3,24 @@ package com.aec.hrtracker;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
 
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -24,9 +29,11 @@ import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final int REQ_LOC_PERMS = 201;
+    private static final int REQ_FILE_CHOOSER = 301;
 
     private WebView webView;
     private OfflineQueue offlineQueue;
+    private ValueCallback<Uri[]> filePathCallback;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -42,6 +49,8 @@ public class MainActivity extends Activity {
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(true);
         ws.setGeolocationEnabled(true);
+        ws.setAllowFileAccess(true);
+        ws.setAllowContentAccess(true);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
@@ -53,6 +62,51 @@ public class MainActivity extends Activity {
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
                 callback.invoke(origin, true, false);
             }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    startActivityForResult(Intent.createChooser(intent, "انتخاب فایل"), REQ_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "امکان باز کردن انتخابگر فایل وجود ندارد", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+            }
+        });
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            try {
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                    req.setMimeType(mimetype);
+                    req.addRequestHeader("User-Agent", userAgent);
+                    req.setTitle(fileName);
+                    req.setDescription("در حال دانلود از سامانه AEC");
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.enqueue(req);
+                        Toast.makeText(MainActivity.this, "دانلود فایل آغاز شد (پوشه Downloads)", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                }
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception ignored) {}
+            }
         });
 
         webView.setWebViewClient(new WebViewClient() {
@@ -60,7 +114,7 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String host = uri.getHost() != null ? uri.getHost() : "";
-                if (host.contains("aec-r10z1-debug.github.io")
+                if (host.contains("github.io")
                         || host.contains("script.google.com")
                         || host.contains("script.googleusercontent.com")) {
                     return false;
@@ -86,6 +140,23 @@ public class MainActivity extends Activity {
 
         webView.loadUrl(AppConfig.WEB_APP_URL);
         ensureTrackingIfLoggedIn(false);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_FILE_CHOOSER) {
+            if (filePathCallback == null) return;
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                Uri uri = data.getData();
+                if (uri != null) {
+                    results = new Uri[]{uri};
+                }
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
     }
 
     @Override
